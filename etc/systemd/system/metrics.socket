@@ -1,0 +1,11 @@
+[Unit]
+Description=On-demand HTTP metrics listener
+
+[Socket]
+ListenStream=127.0.0.1:9014
+Accept=yes
+MaxConnections=8
+MaxConnectionsPerSource=4
+
+[Install]
+WantedBy=sockets.target

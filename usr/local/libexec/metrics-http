@@ -1,0 +1,120 @@
+#!/bin/bash
+# One HTTP request on stdin/stdout; no listener or persistent state.
+set -o pipefail
+export LC_ALL=C
+
+# Exit status: 0=GET /metrics, 40=bad request, 44=path, 45=method.
+request() {
+    local byte line='' first=1 cr=0 size=0 host=0 length=0
+    local method path version name value
+    local token="[!#\$%&'*+.^_\`|~0-9A-Za-z-]+"
+    local request_re="^($token) ([!-~]+) HTTP/(1\.[01])$"
+    local header_re="^($token):(.*)$"
+
+    # read -d '' distinguishes NUL (empty successful read) from EOF.
+    while IFS= read -r -n 1 -d '' byte; do
+        (( ++size <= 8192 )) || return 40
+        [[ -n $byte ]] || return 40
+        if (( cr )); then
+            [[ $byte == $'\n' ]] || return 40
+            cr=0
+            if (( first )); then
+                [[ $line =~ $request_re ]] || return 40
+                method=${BASH_REMATCH[1]}
+                path=${BASH_REMATCH[2]}
+                version=${BASH_REMATCH[3]}
+                first=0
+            elif [[ -z $line ]]; then
+                [[ $version != 1.1 || $host == 1 ]] || return 40
+                [[ $method == GET ]] || return 45
+                [[ $path == /metrics ]] || return 44
+                return 0
+            else
+                [[ $line =~ $header_re ]] || return 40
+                name=${BASH_REMATCH[1],,}
+                value=${BASH_REMATCH[2]}
+                # HTAB is allowed in field values; other controls are not.
+                [[ ! ${value//$'\t'/} =~ [[:cntrl:]] ]] || return 40
+                value=${value#"${value%%[!$' \t']*}"}
+                value=${value%"${value##*[!$' \t']}"}
+                case $name in
+                    host)
+                        (( ++host == 1 )) && [[ -n $value ]] || return 40 ;;
+                    content-length)
+                        (( ++length == 1 )) && [[ $value == 0 ]] || return 40 ;;
+                    transfer-encoding) return 40 ;;
+                esac
+            fi
+            line=''
+        elif [[ $byte == $'\r' ]]; then
+            cr=1
+        elif [[ $byte == $'\n' ]]; then
+            return 40
+        else
+            line+=$byte
+            if (( first && ${#line} > 2048 )); then return 40; fi
+        fi
+    done
+    return 40
+}
+
+# Run under one deadline, including draining stdout and checking exit status.
+collect() {
+    set -o pipefail
+    "$@" </dev/null | head -c 1048577 | (
+        # read until EOF or NUL; NUL is never valid Prometheus text.
+        if IFS= read -r -d '' data; then
+            printf '%s\n' 'metrics-http: NUL in collector output' >&2
+            exit 1
+        fi
+        if (( ${#data} > 1048576 )); then
+            printf '%s\n' 'metrics-http: collector output too large' >&2
+            exit 1
+        fi
+        if [[ -n $data && $data != *$'\n' ]]; then
+            printf '%s\n' 'metrics-http: collector output missing final LF' >&2
+            exit 1
+        fi
+        # Sentinel preserves all trailing LF bytes through command substitution.
+        printf '%s.' "$data"
+    )
+}
+
+respond() {
+    local code=$1 reason=$2 type='text/plain; charset=utf-8'
+    [[ $code != 200 ]] || type='text/plain; version=0.0.4; charset=utf-8'
+    {
+        printf 'HTTP/1.1 %s %s\r\nContent-Type: %s\r\nContent-Length: %s\r\nConnection: close\r\n' \
+            "$code" "$reason" "$type" "${#body}"
+        if [[ $code == 405 ]]; then printf 'Allow: GET\r\n'; fi
+        printf '\r\n%s' "$body"
+    } | timeout -k 0.2s 1s cat
+}
+
+if (( $# == 0 )) || [[ $1 != /* ]]; then
+    printf '%s\n' 'usage: metrics-http /absolute/collector [ARGS...]' >&2
+    exit 2
+fi
+
+# Only fixed local function definitions are passed to bash -c; never HTTP data.
+# GNU timeout uses elapsed time, avoiding wall-clock changes and per-byte renewal.
+timeout -k 0.2s 2s /bin/bash -c "$(declare -f request); request"
+case $? in
+    0)
+        if body=$(timeout -k 0.2s 4s /bin/bash -c "$(declare -f collect); collect \"\$@\"" metrics-http "$@"); then
+            body=${body%.}
+            code=200 reason='OK'
+        else
+            printf '%s\n' 'metrics-http: collector failed or timed out' >&2
+            code=503 reason='Service Unavailable'
+        fi ;;
+    44) code=404 reason='Not Found' ;;
+    45) code=405 reason='Method Not Allowed' ;;
+    *)  code=400 reason='Bad Request' ;;
+esac
+
+if [[ $code != 200 ]]; then body=$reason$'\n'; fi
+if ! respond "$code" "$reason"; then
+    printf '%s\n' 'metrics-http: response failed or timed out' >&2
+    exit 1
+fi

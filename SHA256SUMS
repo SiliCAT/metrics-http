@@ -1,0 +1,3 @@
+fdbe478bb52efa5b2a36e81c88a9277bb8a44bb0e5fb836cf19634992155aff3  usr/local/libexec/metrics-http
+b048595a81ff902f98e890ef38100744df1a707d1602541f432a6b94c319e955  etc/systemd/system/metrics.socket
+81febedc8f3f7f33c03d99de61daf47c3a2fa228fe562243ce16f49e8ec26b1a  etc/systemd/system/metrics@.service
